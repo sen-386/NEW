@@ -1,10 +1,8 @@
 // Veyra's own translation layer — «ترجمة».
 //
-// Veyra translates by itself: it reads the picture it is showing with Windows'
-// OCR, translates English into Arabic with the local model in ../../translate,
-// and draws the Arabic back over the picture (dialogue at the bottom, menu and
-// phone text where the words were). This panel only controls that local layer
-// on 127.0.0.1:9232 — nothing is sent anywhere.
+// Veyra reads the picture it is showing with Windows OCR and draws Arabic over
+// the source. Its small local translation model is downloaded once on request.
+// Inference stays on this PC; no video frames or recognized text are uploaded.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -27,6 +25,11 @@ ColumnLayout {
     property bool menus: true
     property bool ocrReady: false
     property bool mtReady: false
+    property bool modelAvailable: false
+    property bool modelDownloading: false
+    property bool modelLoading: false
+    property real modelBytes: 0
+    property real modelTotalBytes: 67282620
     property string gameName: "GTA VI"
     property int beams: 4
     property string liveText: ""
@@ -39,6 +42,12 @@ ColumnLayout {
     property real capSize: 1.0
     property real capOpacity: 0.5
     property string capColor: "#FFFFFF"
+
+    function formatBytes(bytes) {
+        const n = Math.max(0, Number(bytes) || 0)
+        if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB"
+        return (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + " MB"
+    }
 
     function getState(done) {
         const xhr = new XMLHttpRequest()
@@ -83,6 +92,11 @@ ColumnLayout {
                 panel.menus = s.menus !== false
                 panel.ocrReady = s.ocr === true
                 panel.mtReady = s.mt === true
+                panel.modelAvailable = s.modelAvailable === true
+                panel.modelDownloading = s.modelDownloading === true
+                panel.modelLoading = s.modelLoading === true
+                panel.modelBytes = Number(s.modelBytes) || 0
+                panel.modelTotalBytes = Number(s.modelTotalBytes) || panel.modelTotalBytes
                 panel.gameName = s.game ? String(s.game) : panel.gameName
                 panel.beams = Number(s.beams) || panel.beams
                 panel.liveText = s.a || ""
@@ -119,6 +133,11 @@ ColumnLayout {
         post(JSON.stringify({ size: panel.capSize, opacity: panel.capOpacity, color: panel.capColor }))
     }
 
+    function downloadModel() {
+        if (panel.up && !panel.modelDownloading && !panel.modelAvailable)
+            post(JSON.stringify({ downloadModel: true }))
+    }
+
     Timer {
         interval: 1200
         running: panel.visible
@@ -143,9 +162,12 @@ ColumnLayout {
     }
     Timer { id: styleDebounce; interval: 220; onTriggered: panel.applyStyle() }
 
-    readonly property string stateText: starting ? qsTr("جارٍ التشغيل…")
+    readonly property string stateText: modelDownloading ? qsTr("جارٍ تنزيل نموذج الترجمة…")
+        : modelLoading ? qsTr("جارٍ تشغيل نموذج الترجمة…")
+        : starting ? qsTr("جارٍ التشغيل…")
         : up ? (ocrReady && mtReady
                 ? (show ? qsTr("يعمل · ترجمة فيورا") : qsTr("متصل · الترجمة مخفية"))
+                : !modelAvailable ? qsTr("متصل · يلزم تنزيل نموذج الترجمة")
                 : qsTr("متصل · المحركات لم تجهز"))
         : qsTr("غير متصل")
 
@@ -153,7 +175,7 @@ ColumnLayout {
     Text {
         Layout.fillWidth: true
         visible: !panel.compact
-        text: qsTr("فيورا يترجم المصدر المفتوح داخل المشغل: يقرأ النص الظاهر ويعرض العربية كطبقة فوق الفيديو. لا يغيّر ملف المصدر أو يعيد ضغطه، لذلك لا تتأثر جودته. يبدأ المحرك المرفق تلقائياً، وكل المعالجة محلية بلا إنترنت.")
+        text: qsTr("يقرأ فيورا النص الظاهر في الفيديو ويعرض العربية فوقه من دون تعديل المصدر أو جودته. أول مرة اضغط «تحميل نموذج الترجمة» لتنزيل نموذج خفيف بحجم نحو 64 MiB؛ بعدها تتم الترجمة محلياً على جهازك ولا يُرسل الفيديو أو النص إلى الإنترنت.")
         color: Theme.t2
         font.family: Theme.fontUi
         font.pixelSize: Theme.fsBody
@@ -163,8 +185,8 @@ ColumnLayout {
     VGroup {
         VRow {
             label: qsTr("طبقة الترجمة")
-            hint: starting ? qsTr("يُحمَّل محرك الترجمة والمحاكاة النصية، ثوانٍ قليلة…")
-                : up ? qsTr("محلي فقط على 127.0.0.1 — لا يُرسل شيء للإنترنت")
+            hint: starting ? qsTr("جارٍ تشغيل قارئ النصوص…")
+                : up ? qsTr("بعد تنزيل النموذج، يعمل OCR والترجمة محلياً على هذا الجهاز")
                 : startFailed ? qsTr("تعذر تشغيل الطبقة تلقائياً. اقرأ سبب المشكلة الظاهر أسفل اللوحة ثم أعد المحاولة.")
                 : qsTr("تبدأ الطبقة تلقائياً عند فتح هذه الصفحة، وتبقى مع فيورا حتى توقفها")
             RowLayout {
@@ -219,9 +241,52 @@ ColumnLayout {
     }
 
     VGroup {
+        visible: panel.up && (!panel.modelAvailable || panel.modelDownloading || panel.modelLoading)
+        VRow {
+            label: qsTr("نموذج ترجمة خفيف · English → العربية")
+            hint: panel.modelDownloading
+                ? qsTr("تم تنزيل %1 من %2 · المتبقي %3")
+                    .arg(panel.formatBytes(panel.modelBytes))
+                    .arg(panel.formatBytes(panel.modelTotalBytes))
+                    .arg(panel.formatBytes(Math.max(0, panel.modelTotalBytes - panel.modelBytes)))
+                : panel.modelLoading
+                    ? qsTr("اكتمل التنزيل؛ جارٍ تشغيل النموذج محلياً…")
+                    : qsTr("تنزيل لمرة واحدة بحجم نحو %1. يلزم الإنترنت الآن فقط.")
+                        .arg(panel.formatBytes(panel.modelTotalBytes))
+            ColumnLayout {
+                spacing: 6
+                VButton {
+                    visible: !panel.modelAvailable && !panel.modelDownloading && !panel.modelLoading
+                    enabled: panel.up
+                    text: qsTr("تحميل النموذج وتشغيله")
+                    onClicked: panel.downloadModel()
+                }
+                ProgressBar {
+                    Layout.preferredWidth: 190
+                    visible: panel.modelDownloading
+                    from: 0
+                    to: 1
+                    value: panel.modelTotalBytes > 0
+                        ? Math.max(0, Math.min(1, panel.modelBytes / panel.modelTotalBytes)) : 0
+                    indeterminate: panel.modelTotalBytes <= 0
+                }
+                Text {
+                    visible: panel.modelDownloading
+                    text: panel.modelTotalBytes > 0
+                        ? Math.round(panel.modelBytes * 100 / panel.modelTotalBytes) + "%"
+                        : qsTr("جارٍ حساب الحجم…")
+                    color: Theme.t2
+                    font.family: Theme.fontUi
+                    font.pixelSize: Theme.fsSmall
+                }
+            }
+        }
+    }
+
+    VGroup {
         VRow {
             label: qsTr("لغة الترجمة")
-            hint: qsTr("إنجليزي ← عربي. الترجمة تجري داخل الجهاز بمحرك فيورا، بلا إنترنت وبلا خدمة خارجية.")
+            hint: qsTr("إنجليزي ← عربي. النموذج يعمل على جهازك بعد تنزيله مرة واحدة.")
             VTag { text: qsTr("العربية"); kind: "ok" }
         }
         VRow {
@@ -366,7 +431,7 @@ ColumnLayout {
 
     Text {
         Layout.fillWidth: true
-        text: qsTr("ملاحظة: الترجمة طبقة عرض منفصلة ولا تغيّر جودة المصدر. حين تكون اللعبة Fullscreen حصرياً لا تظهر الطبقة فوقها؛ اجعل العرض Windowed Borderless.")
+        text: qsTr("ملاحظة: تنزيل النموذج يحتاج اتصالاً بالإنترنت مرة واحدة. بعد ذلك تتم الترجمة محلياً، والطبقة لا تغيّر جودة المصدر. Fullscreen الحصري قد يمنع ظهور الطبقة.")
         color: Theme.t3
         font.family: Theme.fontUi
         font.pixelSize: Theme.fsSmall

@@ -15,10 +15,13 @@ using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Interop;
@@ -374,6 +377,14 @@ namespace VeyraTranslate
 
     sealed class Engine
     {
+        const string ModelDownloadUrl =
+            "https://github.com/sen-386/NEW/releases/download/v2.1.9-translation-r2/opus-mt-en-ar-int8-v1.zip";
+        const string ModelArchiveSha256 = "f9856c9e98b980ed603cf5cdbb4c0db75e44be6a6f62b091cd42097da3e11e1b";
+        const string ModelWeightsSha256 = "990411b123076f5706de0b55a5ba1609322a18306c0e525043a86ab87634ae36";
+        const long ModelArchiveSize = 67282620L;
+        const long ModelWeightsSize = 78424155L;
+        const string ModelFolderName = "opus-mt-en-ar-int8-v1";
+
         public readonly object Sync = new object();
         public RenderState State = new RenderState();
         public volatile bool Running = true, Show = true, Menus = true;
@@ -383,15 +394,21 @@ namespace VeyraTranslate
         public volatile int Beams = 4;   // 1 = fast/greedy, 4-5 = weigh several readings (better meaning)
         public int Frames, Items;
         public string CaptionEn = "", CaptionAr = "";
-        public bool OcrReady, MtReady;
+        public volatile bool OcrReady, MtReady, ModelAvailable, ModelDownloading, ModelLoading;
         public string Note = "";
 
-        Worker _ocr, _mt;
+        volatile Worker _ocr, _mt;
         readonly Dictionary<string, string> _cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, double> _stable = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+        readonly object _modelDownloadLock = new object();
         readonly string _frame;
         readonly string _dir;
+        readonly string _python;
+        readonly string _translatorScript;
+        readonly string _modelDirectory;
+        long _modelDownloadedBytes;
+        long _modelTotalBytes = ModelArchiveSize;
         OverlayWindow _win;
         Dispatcher _dispatcher;
         IntPtr _target;
@@ -402,6 +419,10 @@ namespace VeyraTranslate
             _win = win;
             _dir = AppDomain.CurrentDomain.BaseDirectory;
             _frame = Path.Combine(Path.GetTempPath(), "veyra-translate-" + Process.GetCurrentProcess().Id + ".jpg");
+            _python = Path.Combine(_dir, "python", "python.exe");
+            _translatorScript = Path.Combine(_dir, "quick.py");
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            _modelDirectory = Path.Combine(appData, "Veyra", "Translation", ModelFolderName);
             StartWorkers();
         }
 
@@ -419,22 +440,21 @@ namespace VeyraTranslate
 
         void StartWorkers()
         {
-            string py = Path.Combine(_dir, "python", "python.exe");
-            string script = Path.Combine(_dir, "quick.py");
-            string model = Path.Combine(_dir, "model");
+            string bundledModel = Path.Combine(_dir, "model");
             string ps = Path.Combine(_dir, "ocr.ps1");
-            if (File.Exists(py) && File.Exists(script) && Directory.Exists(model))
+            if (HasModel(bundledModel))
             {
-                try
-                {
-                    _mt = new Worker("mt", py, "-I -u \"" + script + "\" \"" + model + "\"");
-                    var ready = _mt.Call("");
-                    MtReady = ready != null && ready.Contains("\"ready\"");
-                    if (!MtReady) AddNote(WorkerDiagnostic(_mt, ready, "محرك الترجمة"));
-                }
-                catch (Exception e) { AddNote("تعذر تشغيل محرك الترجمة: " + e.Message); }
+                ModelAvailable = true;
+                StartTranslator(bundledModel);
             }
-            else AddNote("ملفات محرك الترجمة غير موجودة؛ يلزم مجلدا translate\\python و translate\\model.");
+            else if (HasModel(_modelDirectory))
+            {
+                ModelAvailable = true;
+                StartTranslator(_modelDirectory);
+            }
+            else
+                AddNote("نموذج الترجمة الخفيف غير محمّل. حمّله من لوحة الترجمة (حوالي 64 MiB).");
+
             if (File.Exists(ps))
             {
                 try
@@ -448,6 +468,188 @@ namespace VeyraTranslate
                 catch (Exception e) { AddNote("تعذر تشغيل قارئ النص OCR: " + e.Message); }
             }
             else AddNote("ملف قارئ النص غير موجود: translate\\ocr.ps1.");
+        }
+
+        static bool HasModel(string directory)
+        {
+            return !string.IsNullOrEmpty(directory)
+                && File.Exists(Path.Combine(directory, "config.json"))
+                && File.Exists(Path.Combine(directory, "model.bin"))
+                && File.Exists(Path.Combine(directory, "source.spm"))
+                && File.Exists(Path.Combine(directory, "target.spm"));
+        }
+
+        void StartTranslator(string modelDirectory)
+        {
+            if (MtReady) return;
+            if (!File.Exists(_python) || !File.Exists(_translatorScript))
+            {
+                AddNote("ملفات تشغيل الترجمة غير موجودة داخل مجلد translate.");
+                return;
+            }
+
+            ModelLoading = true;
+            try
+            {
+                var worker = new Worker("mt", _python,
+                    "-I -u \"" + _translatorScript + "\" \"" + modelDirectory + "\"");
+                _mt = worker;
+                var ready = worker.Call("");
+                MtReady = ready != null && ready.Contains("\"ready\"");
+                if (!MtReady)
+                {
+                    worker.Kill();
+                    AddNote(WorkerDiagnostic(worker, ready, "محرك الترجمة"));
+                }
+                else if (OcrReady)
+                    Note = "";
+            }
+            catch (Exception e)
+            {
+                AddNote("تعذر تشغيل محرك الترجمة: " + e.Message);
+            }
+            finally { ModelLoading = false; }
+        }
+
+        public void DownloadModel()
+        {
+            lock (_modelDownloadLock)
+            {
+                if (ModelAvailable || ModelDownloading || ModelLoading) return;
+                if (!File.Exists(_python) || !File.Exists(_translatorScript))
+                {
+                    Note = "ملفات تشغيل الترجمة غير موجودة داخل مجلد translate.";
+                    return;
+                }
+                ModelDownloading = true;
+                Interlocked.Exchange(ref _modelDownloadedBytes, 0);
+                Interlocked.Exchange(ref _modelTotalBytes, ModelArchiveSize);
+                Note = "";
+            }
+
+            Task.Run((Action)DownloadAndStartModel);
+        }
+
+        void DownloadAndStartModel()
+        {
+            string root = Path.GetDirectoryName(_modelDirectory);
+            string archivePath = Path.Combine(root, ModelFolderName + ".zip.part");
+            string staging = _modelDirectory + ".installing";
+            try
+            {
+                Directory.CreateDirectory(root);
+                if (File.Exists(archivePath)) File.Delete(archivePath);
+
+                using (var client = new WebClient())
+                {
+                    client.Headers[HttpRequestHeader.UserAgent] = "Veyra-Translation/1.0";
+                    client.DownloadProgressChanged += (sender, args) =>
+                    {
+                        Interlocked.Exchange(ref _modelDownloadedBytes, args.BytesReceived);
+                        if (args.TotalBytesToReceive > 0)
+                            Interlocked.Exchange(ref _modelTotalBytes, args.TotalBytesToReceive);
+                    };
+                    client.DownloadFileTaskAsync(new Uri(ModelDownloadUrl), archivePath)
+                        .GetAwaiter().GetResult();
+                }
+
+                Interlocked.Exchange(ref _modelDownloadedBytes, new FileInfo(archivePath).Length);
+                Interlocked.Exchange(ref _modelTotalBytes, ModelArchiveSize);
+                string archiveHash = Sha256(archivePath);
+                if (!string.Equals(archiveHash, ModelArchiveSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("لم تتطابق بصمة ملف النموذج؛ أُوقف التثبيت لحماية الملفات.");
+                if (new FileInfo(archivePath).Length != ModelArchiveSize)
+                    throw new InvalidDataException("حجم حزمة النموذج غير متوقع.");
+
+                InstallModelArchive(archivePath, staging, root);
+                if (File.Exists(archivePath)) File.Delete(archivePath);
+                ModelAvailable = true;
+                ModelLoading = true;
+                Note = "اكتمل التنزيل؛ جارٍ تشغيل نموذج الترجمة محلياً…";
+                StartTranslator(_modelDirectory);
+                if (!MtReady && string.IsNullOrWhiteSpace(Note))
+                    Note = "تم تثبيت النموذج لكن تعذر تشغيله. " + WorkerDiagnostic(_mt, null, "محرك الترجمة");
+            }
+            catch (Exception e)
+            {
+                Note = "تعذر تنزيل أو تثبيت نموذج الترجمة: " + e.Message;
+                try
+                {
+                    if (File.Exists(archivePath)) File.Delete(archivePath);
+                    if (Directory.Exists(staging)) Directory.Delete(staging, true);
+                }
+                catch (Exception cleanupError)
+                {
+                    Note += " تعذر تنظيف الملفات المؤقتة: " + cleanupError.Message;
+                }
+                ModelAvailable = HasModel(_modelDirectory);
+            }
+            finally
+            {
+                ModelDownloading = false;
+                ModelLoading = false;
+            }
+        }
+
+        void InstallModelArchive(string archivePath, string staging, string root)
+        {
+            var modelFiles = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "config.json", "model.bin", "shared_vocabulary.json", "source.spm", "target.spm"
+            };
+            var metadataFiles = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "LICENSE.txt", "MODEL-CARD.md"
+            };
+            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+            Directory.CreateDirectory(staging);
+
+            using (var stream = File.OpenRead(archivePath))
+            using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+            {
+                var found = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in archive.Entries)
+                {
+                    string name = entry.FullName;
+                    if (!modelFiles.Contains(name) && !metadataFiles.Contains(name))
+                        throw new InvalidDataException("تحتوي حزمة النموذج على ملف غير متوقع.");
+                    if (!found.Add(name)) throw new InvalidDataException("يوجد ملف مكرر في حزمة النموذج.");
+
+                    string destination = modelFiles.Contains(name)
+                        ? Path.Combine(staging, name)
+                        : Path.Combine(root, name);
+                    using (var input = entry.Open())
+                    using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+                        input.CopyTo(output);
+                }
+
+                foreach (string name in modelFiles)
+                    if (!found.Contains(name))
+                        throw new InvalidDataException("حزمة النموذج ناقصة: " + name);
+                foreach (string name in metadataFiles)
+                    if (!found.Contains(name))
+                        throw new InvalidDataException("حزمة النموذج ناقصة ملف الترخيص أو بطاقة النموذج.");
+            }
+
+            string weights = Path.Combine(staging, "model.bin");
+            if (new FileInfo(weights).Length != ModelWeightsSize
+                || !string.Equals(Sha256(weights), ModelWeightsSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("لم تتطابق بصمة أوزان النموذج.");
+
+            if (Directory.Exists(_modelDirectory)) Directory.Delete(_modelDirectory, true);
+            Directory.Move(staging, _modelDirectory);
+        }
+
+        static string Sha256(string path)
+        {
+            using (var algorithm = SHA256.Create())
+            using (var stream = File.OpenRead(path))
+            {
+                var hash = algorithm.ComputeHash(stream);
+                var result = new StringBuilder(hash.Length * 2);
+                foreach (byte value in hash) result.Append(value.ToString("x2", CultureInfo.InvariantCulture));
+                return result.ToString();
+            }
         }
 
         void AddNote(string message)
@@ -779,6 +981,11 @@ namespace VeyraTranslate
             sb.Append(",\"frames\":").Append(Frames);
             sb.Append(",\"ocr\":").Append(OcrReady ? "true" : "false");
             sb.Append(",\"mt\":").Append(MtReady ? "true" : "false");
+            sb.Append(",\"modelAvailable\":").Append(ModelAvailable ? "true" : "false");
+            sb.Append(",\"modelDownloading\":").Append(ModelDownloading ? "true" : "false");
+            sb.Append(",\"modelLoading\":").Append(ModelLoading ? "true" : "false");
+            sb.Append(",\"modelBytes\":").Append(Interlocked.Read(ref _modelDownloadedBytes));
+            sb.Append(",\"modelTotalBytes\":").Append(Interlocked.Read(ref _modelTotalBytes));
             sb.Append(",\"note\":").Append(Json(Note ?? ""));
             sb.Append('}');
             return sb.ToString();
@@ -981,6 +1188,9 @@ namespace VeyraTranslate
                         e.Game = Convert.ToString(v, CultureInfo.InvariantCulture);
                     if (d.TryGetValue("beams", out v) && v != null)
                         e.Beams = Math.Max(1, Math.Min(5, Convert.ToInt32(v, CultureInfo.InvariantCulture)));
+                    if (d.TryGetValue("downloadModel", out v) && v != null
+                        && Convert.ToBoolean(v, CultureInfo.InvariantCulture))
+                        e.DownloadModel();
                 }
                 catch { }
                 return;

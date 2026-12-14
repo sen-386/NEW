@@ -53,10 +53,16 @@ Video translation layer
 -----------------------
 Opening Settings → «ترجمة» or the inspector's translation tab starts
 `translate/VeyraTranslate.exe` automatically; `start.vbs` no longer needs to be
-run separately. The helper starts its bundled OCR and translation workers and
-reports their actual startup errors in the panel. Keep the helper, Python
-runtime, OCR script, and model directory alongside the main application.
+run separately. If the model is missing, choose «تحميل النموذج وتشغيله» in the
+panel. It downloads the 67 MB OPUS-MT English-to-Arabic CTranslate2 int8 model
+once, verifies its SHA-256, stores it under the user's Local AppData, and starts
+translation automatically. The source model is Helsinki-NLP/opus-mt-en-ar;
+the conversion is published by Vorago Studios under Apache-2.0. The archive
+includes the model card and license.
 
 Translation is drawn as a separate on-screen overlay over the video currently
 shown by Veyra. It does not write to, re-encode, or change the quality of the
-source file. Processing stays local to the PC.
+source file. Internet is required for the first model download only; after that,
+OCR and translation run locally. Neither video frames nor recognized text are
+sent to a server. Keep the helper, Python runtime, and OCR script alongside the
+main application.

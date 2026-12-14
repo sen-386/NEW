@@ -1,0 +1,27 @@
+name: Build translation helper
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-translation.yml"
+      - "translate/VeyraTranslate.cs"
+      - "translate/VeyraTranslate.csproj"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build VeyraTranslate.exe
+        shell: pwsh
+        run: msbuild translate/VeyraTranslate.csproj /t:Rebuild /p:Configuration=Release /verbosity:minimal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VeyraTranslate
+          path: translate/bin/Release/VeyraTranslate.exe
+          if-no-files-found: error
